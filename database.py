@@ -12,9 +12,10 @@ DB_PATH = Path(os.getenv("DB_PATH") or (Path(__file__).resolve().parent / "ratin
 
 
 @contextmanager
-def _connect(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+def _connect(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    target = DB_PATH if db_path is None else db_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(target)
     conn.row_factory = sqlite3.Row
     try:
         with conn:
@@ -23,7 +24,7 @@ def _connect(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def init_db(db_path: Path = DB_PATH) -> None:
+def init_db(db_path: Path | None = None) -> None:
     """Create the ratings table if it does not already exist and migrate old schemas."""
     with _connect(db_path) as conn:
         conn.execute(
@@ -132,7 +133,7 @@ def save_rating(
     underrated_thumb_id: str | None = None,
     score: float,
     comment: str | None,
-    db_path: Path = DB_PATH,
+    db_path: Path | None = None,
 ) -> int:
     """Insert a new rating and return its row ID."""
     clean_comment = comment.strip() if comment and comment.strip() else None
@@ -171,24 +172,47 @@ def save_rating(
 
 
 def get_user_ratings(
-    user_id: int, limit: int = 10, db_path: Path = DB_PATH
+    user_id: int,
+    limit: int | None = None,
+    offset: int = 0,
+    db_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Return the most recent ratings submitted by a user."""
+    """Return ratings submitted by a user (newest first). Pass limit=None for all."""
     with _connect(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT * FROM ratings
-            WHERE user_id = ?
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (user_id, limit),
-        ).fetchall()
+        if limit is None:
+            rows = conn.execute(
+                """
+                SELECT * FROM ratings
+                WHERE user_id = ?
+                ORDER BY id DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM ratings
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (user_id, limit, max(0, offset)),
+            ).fetchall()
     return [dict(row) for row in rows]
 
 
+def count_user_ratings(user_id: int, db_path: Path | None = None) -> int:
+    """Return the total number of ratings submitted by a user."""
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM ratings WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return int(row["total"]) if row else 0
+
+
 def get_rating_by_id(
-    rating_id: int, db_path: Path = DB_PATH
+    rating_id: int, db_path: Path | None = None
 ) -> dict[str, Any] | None:
     """Return a single rating by ID, or None if not found."""
     with _connect(db_path) as conn:
@@ -199,7 +223,7 @@ def get_rating_by_id(
     return dict(row) if row else None
 
 
-def get_pack_stats(pack_name: str, db_path: Path = DB_PATH) -> dict[str, Any] | None:
+def get_pack_stats(pack_name: str, db_path: Path | None = None) -> dict[str, Any] | None:
     """Return aggregate statistics for a sticker pack (case-insensitive)."""
     with _connect(db_path) as conn:
         row = conn.execute(

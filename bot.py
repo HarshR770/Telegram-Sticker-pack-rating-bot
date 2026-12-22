@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,11 @@ PACK_LINK_RE = re.compile(
 )
 PACK_SHORT_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 MAX_COMMENT_LENGTH = 500
+COMMENT_TIMEOUT_SECONDS = 120  # Auto-skip optional comment after 2 minutes
+MY_RATINGS_PAGE_SIZE = 10
+
+# Active comment auto-skip asyncio tasks keyed by (chat_id, user_id)
+_COMMENT_TIMERS: dict[tuple[int, int], asyncio.Task[None]] = {}
 
 
 def extract_pack_name(text: str) -> str | None:
@@ -118,8 +124,11 @@ def format_rating_summary(rating: dict[str, Any]) -> str:
     ]
 
     if comment:
+        escaped_comment = html.escape(comment)
+        if len(escaped_comment) > 700:
+            escaped_comment = escaped_comment[:697].rstrip() + "..."
         lines.append("")
-        lines.append(f"💬 <b>Comment:</b> {html.escape(comment)}")
+        lines.append(f"💬 <b>Comment:</b> {escaped_comment}")
 
     return "\n".join(lines)
 
@@ -203,8 +212,8 @@ async def _fetch_tier_media(
 
 
 async def send_rating_card(
-    target_message: Message,
     bot,
+    chat_id: int,
     rating: dict[str, Any],
     *,
     show_actions: bool = True,
@@ -232,7 +241,8 @@ async def send_rating_card(
 
             if mp4_result is not None:
                 mp4_buf, duration = mp4_result
-                await target_message.reply_animation(
+                await bot.send_animation(
+                    chat_id=chat_id,
                     animation=mp4_buf,
                     caption=caption,
                     parse_mode=ParseMode.HTML,
@@ -252,7 +262,8 @@ async def send_rating_card(
                 score=float(rating["score"]),
                 images=images,
             )
-            await target_message.reply_photo(
+            await bot.send_photo(
+                chat_id=chat_id,
                 photo=card_png,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
@@ -261,8 +272,9 @@ async def send_rating_card(
             return
 
     # Fallback: send summary + 3 native stickers so video/animated stickers still show as-is
-    summary_msg = await target_message.reply_text(
-        caption,
+    summary_msg = await bot.send_message(
+        chat_id=chat_id,
+        text=caption,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
         reply_markup=markup,
@@ -284,15 +296,118 @@ def _draft_chat_key(update: Update) -> int:
     return chat.id if chat else 0
 
 
+def _session_key(chat_id: int, user_id: int) -> tuple[int, int]:
+    return (chat_id, user_id)
+
+
+def _cancel_comment_timer(chat_id: int, user_id: int) -> None:
+    task = _COMMENT_TIMERS.pop(_session_key(chat_id, user_id), None)
+    if task and not task.done():
+        task.cancel()
+
+
 def _get_draft(update: Update, context: ContextTypes.DEFAULT_TYPE) -> dict[str, Any]:
     drafts = context.user_data.setdefault("drafts", {})
     return drafts.setdefault(_draft_chat_key(update), {})
 
 
-def _clear_draft(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+def _pop_draft(update: Update, context: ContextTypes.DEFAULT_TYPE) -> dict[str, Any] | None:
+    chat_id = _draft_chat_key(update)
+    user = update.effective_user
+    if user:
+        _cancel_comment_timer(chat_id, user.id)
     drafts = context.user_data.get("drafts")
     if isinstance(drafts, dict):
-        drafts.pop(_draft_chat_key(update), None)
+        return drafts.pop(chat_id, None)
+    return None
+
+
+def _clear_draft(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    _pop_draft(update, context)
+
+
+def _track_step_message(draft: dict[str, Any], message: Message | None) -> None:
+    if not message:
+        return
+    ids: list[int] = draft.setdefault("step_msg_ids", [])
+    if message.message_id not in ids:
+        ids.append(message.message_id)
+
+
+async def _cleanup_step_messages(bot, chat_id: int, msg_ids: list[int]) -> None:
+    """Delete intermediate step messages so only the final rating card remains."""
+    for mid in msg_ids:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except TelegramError:
+            # Ignore already-deleted messages or user messages the bot lacks permission to delete
+            continue
+
+
+async def _comment_timeout_worker(
+    *,
+    bot,
+    chat_id: int,
+    user,
+    user_data: dict[str, Any],
+    timer_token: str,
+    delay: float = COMMENT_TIMEOUT_SECONDS,
+) -> None:
+    """Wait for `delay` seconds; if still on the same comment step, auto-skip and submit."""
+    try:
+        await asyncio.sleep(delay)
+    except asyncio.CancelledError:
+        return
+
+    drafts = user_data.get("drafts")
+    if not isinstance(drafts, dict):
+        return
+    draft = drafts.get(chat_id)
+    if not draft or draft.get("timer_token") != timer_token:
+        return
+
+    # Pop atomically before any await so double-submit cannot occur
+    draft = drafts.pop(chat_id, None)
+    _COMMENT_TIMERS.pop(_session_key(chat_id, user.id), None)
+    if not draft or "pack_name" not in draft:
+        return
+
+    logger.info(
+        "Comment timed out after %.0fs for user=%s chat=%s — auto-skipping",
+        delay,
+        user.id,
+        chat_id,
+    )
+    await _save_and_publish_rating(
+        bot=bot,
+        chat_id=chat_id,
+        user=user,
+        draft=draft,
+        comment=None,
+    )
+
+
+def _schedule_comment_timer(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, draft: dict[str, Any]
+) -> None:
+    """Start (or reset) the 2-minute auto-skip timer for the optional comment step."""
+    user = update.effective_user
+    chat = update.effective_chat
+    if not user or not chat:
+        return
+    _cancel_comment_timer(chat.id, user.id)
+    token = uuid.uuid4().hex
+    draft["timer_token"] = token
+    task = asyncio.create_task(
+        _comment_timeout_worker(
+            bot=context.bot,
+            chat_id=chat.id,
+            user=user,
+            user_data=context.user_data,
+            timer_token=token,
+        )
+    )
+    _COMMENT_TIMERS[_session_key(chat.id, user.id)] = task
 
 
 def _group_privacy_tip(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
@@ -328,6 +443,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def begin_rating(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Entry point for /rate command or 'Rate a Sticker Pack' button."""
     _clear_draft(update, context)
+    draft = _get_draft(update, context)
     prompt = (
         "📦 <b>Step 1/5 — Select a Sticker Pack</b>\n\n"
         "Send me <b>any sticker</b> from the pack you want to rate,\n"
@@ -336,13 +452,16 @@ async def begin_rating(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     )
     if update.callback_query:
         await update.callback_query.answer()
-        await update.callback_query.message.reply_text(
+        sent = await update.callback_query.message.reply_text(
             prompt, parse_mode=ParseMode.HTML, reply_markup=cancel_keyboard()
         )
+        _track_step_message(draft, sent)
     elif update.message:
-        await update.message.reply_text(
+        _track_step_message(draft, update.message)
+        sent = await update.message.reply_text(
             prompt, parse_mode=ParseMode.HTML, reply_markup=cancel_keyboard()
         )
+        _track_step_message(draft, sent)
     return SELECT_PACK
 
 
@@ -352,58 +471,66 @@ async def receive_pack(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     if not message:
         return SELECT_PACK
 
+    draft = _get_draft(update, context)
+    _track_step_message(draft, message)
+
     pack_name: str | None = None
     if message.sticker:
         pack_name = message.sticker.set_name
         if not pack_name:
-            await message.reply_text(
+            sent = await message.reply_text(
                 "⚠️ That sticker doesn't belong to a public sticker pack. "
                 "Please send another sticker or paste a pack link.",
                 reply_markup=cancel_keyboard(),
             )
+            _track_step_message(draft, sent)
             return SELECT_PACK
     elif message.text:
         pack_name = extract_pack_name(message.text)
 
     if not pack_name:
-        await message.reply_text(
+        sent = await message.reply_text(
             "⚠️ I couldn't read a sticker pack from that.\n"
             "Please send a <b>sticker</b> from the pack or a link like "
             "<code>https://t.me/addstickers/PackName</code>.",
             parse_mode=ParseMode.HTML,
             reply_markup=cancel_keyboard(),
         )
+        _track_step_message(draft, sent)
         return SELECT_PACK
 
     try:
         sticker_set = await context.bot.get_sticker_set(pack_name)
     except (BadRequest, TelegramError) as exc:
         logger.warning("Failed to fetch sticker set %s: %s", pack_name, exc)
-        await message.reply_text(
+        sent = await message.reply_text(
             "⚠️ I couldn't find that sticker pack. Double-check the link/name or "
             "send a sticker directly from the pack.",
             reply_markup=cancel_keyboard(),
         )
+        _track_step_message(draft, sent)
         return SELECT_PACK
 
     if len(sticker_set.stickers) < 3:
-        await message.reply_text(
+        sent = await message.reply_text(
             f"⚠️ <b>{html.escape(sticker_set.title)}</b> only has "
             f"{len(sticker_set.stickers)} sticker(s). "
             "Please choose a pack with at least <b>3 stickers</b>.",
             parse_mode=ParseMode.HTML,
             reply_markup=cancel_keyboard(),
         )
+        _track_step_message(draft, sent)
         return SELECT_PACK
 
-    draft = _get_draft(update, context)
+    step_msg_ids = draft.get("step_msg_ids", [])
     draft.clear()
+    draft["step_msg_ids"] = step_msg_ids
     draft["pack_name"] = sticker_set.name
     draft["pack_title"] = sticker_set.title
     draft["used_unique_ids"] = set()
 
     pack_url = f"https://t.me/addstickers/{html.escape(sticker_set.name)}"
-    await message.reply_text(
+    sent = await message.reply_text(
         f"✅ Selected pack: <a href=\"{pack_url}\"><b>{html.escape(sticker_set.title)}</b></a> "
         f"({len(sticker_set.stickers)} stickers)\n\n"
         "🏆 <b>Step 2/5 — Pick the BEST sticker</b>\n"
@@ -412,6 +539,7 @@ async def receive_pack(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         disable_web_page_preview=True,
         reply_markup=cancel_keyboard(),
     )
+    _track_step_message(draft, sent)
     return PICK_BEST
 
 
@@ -432,18 +560,21 @@ async def _handle_tier_pick(
     if not message or not expected_pack:
         return SELECT_PACK
 
+    _track_step_message(draft, message)
+
     if not message.sticker:
-        await message.reply_text(
+        sent = await message.reply_text(
             "Please send a <b>sticker</b> from the selected pack.",
             parse_mode=ParseMode.HTML,
             reply_markup=cancel_keyboard(),
         )
+        _track_step_message(draft, sent)
         return current_state
 
     sticker = message.sticker
     if not sticker.set_name or sticker.set_name.lower() != expected_pack.lower():
         pack_url = f"https://t.me/addstickers/{html.escape(expected_pack)}"
-        await message.reply_text(
+        sent = await message.reply_text(
             f"⚠️ That sticker isn't from <a href=\"{pack_url}\">"
             f"<b>{html.escape(draft['pack_title'])}</b></a>.\n"
             "Open the pack link above and send a sticker from it!",
@@ -451,15 +582,17 @@ async def _handle_tier_pick(
             disable_web_page_preview=True,
             reply_markup=cancel_keyboard(),
         )
+        _track_step_message(draft, sent)
         return current_state
 
     used_ids: set[str] = draft.setdefault("used_unique_ids", set())
     if sticker.file_unique_id in used_ids:
-        await message.reply_text(
+        sent = await message.reply_text(
             "⚠️ You already picked that sticker for another tier! "
             "Choose a different sticker from the pack.",
             reply_markup=cancel_keyboard(),
         )
+        _track_step_message(draft, sent)
         return current_state
 
     used_ids.add(sticker.file_unique_id)
@@ -471,11 +604,12 @@ async def _handle_tier_pick(
         draft[f"{tier_key}_thumb_id"] = sticker.file_id
 
     reply_markup = score_keyboard() if next_state == PICK_SCORE else cancel_keyboard()
-    await message.reply_text(
+    sent = await message.reply_text(
         next_prompt,
         parse_mode=ParseMode.HTML,
         reply_markup=reply_markup,
     )
+    _track_step_message(draft, sent)
     return next_state
 
 
@@ -525,10 +659,12 @@ async def receive_underrated(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 def _comment_prompt(score: float) -> str:
+    minutes = COMMENT_TIMEOUT_SECONDS // 60
     return (
         f"🎯 Score selected: <b>{format_score(score)}/10</b>\n\n"
         "💬 <b>Optional Comment</b>\n"
-        "Type a short review, tap <b>Skip Comment</b> below, or type <code>skip</code>."
+        "Type a short review, tap <b>Skip Comment</b> below, or type <code>skip</code>.\n"
+        f"<i>(Auto-skips in {minutes} minutes if no comment is sent.)</i>"
     )
 
 
@@ -539,10 +675,13 @@ async def receive_score_callback(
     if not query or not query.data:
         return PICK_SCORE
     await query.answer()
+    draft = _get_draft(update, context)
+    if "pack_name" not in draft:
+        return ConversationHandler.END
     score = parse_score(query.data.split(":", 1)[1])
     if score is None:
         return PICK_SCORE
-    _get_draft(update, context)["score"] = score
+    draft["score"] = score
     # Remove old score buttons and send a fresh comment prompt so Skip stays in view
     try:
         await query.edit_message_text(
@@ -553,11 +692,14 @@ async def receive_score_callback(
         pass
     target_msg = query.message
     if target_msg:
-        await target_msg.reply_text(
+        _track_step_message(draft, target_msg)
+        sent = await target_msg.reply_text(
             _comment_prompt(score),
             parse_mode=ParseMode.HTML,
             reply_markup=comment_keyboard(),
         )
+        _track_step_message(draft, sent)
+    _schedule_comment_timer(update, context, draft)
     return ENTER_COMMENT
 
 
@@ -565,33 +707,41 @@ async def receive_score_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
     message = update.message
     if not message or not message.text:
         return PICK_SCORE
+    draft = _get_draft(update, context)
+    if "pack_name" not in draft:
+        return ConversationHandler.END
+    _track_step_message(draft, message)
     score = parse_score(message.text)
     if score is None:
-        await message.reply_text(
+        sent = await message.reply_text(
             "⚠️ Please enter a number from <b>0</b> to <b>10</b> "
             "(decimals like <code>7.5</code> are supported), or tap a button.",
             parse_mode=ParseMode.HTML,
             reply_markup=score_keyboard(),
         )
+        _track_step_message(draft, sent)
         return PICK_SCORE
 
-    _get_draft(update, context)["score"] = score
-    await message.reply_text(
+    draft["score"] = score
+    sent = await message.reply_text(
         _comment_prompt(score),
         parse_mode=ParseMode.HTML,
         reply_markup=comment_keyboard(),
     )
+    _track_step_message(draft, sent)
+    _schedule_comment_timer(update, context, draft)
     return ENTER_COMMENT
 
 
-async def _finalize_rating(
-    update: Update,
-    target_message: Message,
+async def _save_and_publish_rating(
+    *,
+    bot,
+    chat_id: int,
     user,
-    context: ContextTypes.DEFAULT_TYPE,
+    draft: dict[str, Any],
     comment: str | None,
-) -> int:
-    draft = _get_draft(update, context)
+) -> None:
+    """Persist the rating, post the final result card, and remove all step messages."""
     rating_id = database.save_rating(
         user_id=user.id,
         username=user.username,
@@ -611,10 +761,32 @@ async def _finalize_rating(
         comment=comment,
     )
     saved = database.get_rating_by_id(rating_id)
-    _clear_draft(update, context)
+    step_msg_ids: list[int] = list(draft.get("step_msg_ids", []))
 
+    # Send result FIRST (no reply to a deleted step message), then remove all steps
     if saved:
-        await send_rating_card(target_message, context.bot, saved, show_actions=True)
+        await send_rating_card(bot, chat_id, saved, show_actions=True)
+    if step_msg_ids:
+        await _cleanup_step_messages(bot, chat_id, step_msg_ids)
+
+
+async def _finalize_rating(
+    update: Update,
+    target_message: Message,
+    user,
+    context: ContextTypes.DEFAULT_TYPE,
+    comment: str | None,
+) -> int:
+    draft = _pop_draft(update, context)
+    if not draft or "pack_name" not in draft:
+        return ConversationHandler.END
+    await _save_and_publish_rating(
+        bot=context.bot,
+        chat_id=target_message.chat_id,
+        user=user,
+        draft=draft,
+        comment=comment,
+    )
     return ConversationHandler.END
 
 
@@ -624,15 +796,22 @@ async def receive_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not message or not user:
         return ENTER_COMMENT
 
+    draft = _get_draft(update, context)
+    if "pack_name" not in draft:
+        # Comment was already auto-skipped by the 2-minute timer
+        return ConversationHandler.END
+
+    _track_step_message(draft, message)
     comment = (message.text or "").strip()
     if comment.lower() in {"skip", "/skip"}:
         return await _finalize_rating(update, message, user, context, None)
     if len(comment) > MAX_COMMENT_LENGTH:
-        await message.reply_text(
+        sent = await message.reply_text(
             f"⚠️ Comment is too long ({len(comment)} chars). "
             f"Please keep it under {MAX_COMMENT_LENGTH} characters or tap Skip.",
             reply_markup=comment_keyboard(),
         )
+        _track_step_message(draft, sent)
         return ENTER_COMMENT
 
     return await _finalize_rating(update, message, user, context, comment)
@@ -641,48 +820,81 @@ async def receive_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def skip_comment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user = update.effective_user
     if update.callback_query and update.callback_query.message and user:
+        draft = _get_draft(update, context)
+        if "pack_name" not in draft:
+            await update.callback_query.answer("Already submitted!")
+            return ConversationHandler.END
         await update.callback_query.answer("Skipped comment")
         return await _finalize_rating(
             update, update.callback_query.message, user, context, None
         )
     if update.message and user:
+        draft = _get_draft(update, context)
+        if "pack_name" not in draft:
+            return ConversationHandler.END
+        _track_step_message(draft, update.message)
         return await _finalize_rating(update, update.message, user, context, None)
     return ConversationHandler.END
 
 
 async def cancel_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """Cancel an active rating session."""
-    _clear_draft(update, context)
+    """Cancel an active rating session and clean up intermediate step messages."""
+    draft = _pop_draft(update, context)
+    chat = update.effective_chat
+    if draft and chat:
+        step_ids = list(draft.get("step_msg_ids", []))
+        if update.message:
+            step_ids.append(update.message.message_id)
+        if step_ids:
+            await _cleanup_step_messages(context.bot, chat.id, step_ids)
+
     if update.callback_query:
         await update.callback_query.answer("Cancelled")
-        await update.callback_query.message.reply_text(
-            "Rating cancelled. Start again anytime with /rate.",
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text="Rating cancelled. Start again anytime with /rate.",
             reply_markup=home_keyboard(),
         )
-    elif update.message:
-        await update.message.reply_text(
-            "Rating cancelled. Start again anytime with /rate.",
+    elif update.message and chat:
+        await context.bot.send_message(
+            chat_id=chat.id,
+            text="Rating cancelled. Start again anytime with /rate.",
             reply_markup=home_keyboard(),
         )
     return ConversationHandler.END
 
 
 async def my_ratings_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show the user's recent saved ratings as clickable buttons."""
+    """Show all of the user's saved ratings with inline pagination."""
     user = update.effective_user
-    target_msg = update.callback_query.message if update.callback_query else update.message
-    if update.callback_query:
-        await update.callback_query.answer()
+    query = update.callback_query
+    target_msg = query.message if query else update.message
+    page = 0
+    is_page_turn = False
+
+    if query:
+        await query.answer()
+        if query.data and query.data.startswith("my_ratings:page:"):
+            page = max(0, int(query.data.rsplit(":", 1)[1]))
+            is_page_turn = True
+
     if not user or not target_msg:
         return
 
-    ratings = database.get_user_ratings(user.id, limit=10)
-    if not ratings:
+    total = database.count_user_ratings(user.id)
+    if total == 0:
         await target_msg.reply_text(
             "📭 You haven't rated any sticker packs yet.\nTap below to rate your first one!",
             reply_markup=home_keyboard(),
         )
         return
+
+    total_pages = max(1, (total + MY_RATINGS_PAGE_SIZE - 1) // MY_RATINGS_PAGE_SIZE)
+    page = min(page, total_pages - 1)
+    offset = page * MY_RATINGS_PAGE_SIZE
+    ratings = database.get_user_ratings(
+        user.id, limit=MY_RATINGS_PAGE_SIZE, offset=offset
+    )
 
     buttons = [
         [
@@ -693,11 +905,35 @@ async def my_ratings_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
         ]
         for r in ratings
     ]
-    await target_msg.reply_text(
-        "🗂 <b>Your Recent Ratings</b>\nTap any rating to view all 3 tiered stickers:",
-        parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup(buttons),
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(
+                InlineKeyboardButton("◀ Prev", callback_data=f"my_ratings:page:{page - 1}")
+            )
+        nav_row.append(
+            InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="my_ratings:noop")
+        )
+        if page < total_pages - 1:
+            nav_row.append(
+                InlineKeyboardButton("Next ▶", callback_data=f"my_ratings:page:{page + 1}")
+            )
+        buttons.append(nav_row)
+
+    header = (
+        f"🗂 <b>Your Rated Packs ({total} total)</b>\n"
+        "Tap any pack to view its rating card:"
     )
+    markup = InlineKeyboardMarkup(buttons)
+    if is_page_turn:
+        try:
+            await query.edit_message_text(
+                header, parse_mode=ParseMode.HTML, reply_markup=markup
+            )
+            return
+        except TelegramError:
+            pass
+    await target_msg.reply_text(header, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
 async def view_rating_callback(
@@ -714,7 +950,9 @@ async def view_rating_callback(
     if not rating:
         await query.message.reply_text("⚠️ Rating not found.")
         return
-    await send_rating_card(query.message, context.bot, rating, show_actions=False)
+    await send_rating_card(
+        context.bot, query.message.chat_id, rating, show_actions=False
+    )
 
 
 async def pack_stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -743,7 +981,7 @@ async def pack_stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     lines = [
         f"📊 <b>Pack Stats</b>",
         f"📦 <a href=\"{pack_url}\"><b>{html.escape(stats['pack_title'])}</b></a>",
-        f"⭐ Average Score: <b>{stats['avg_score']}/10</b>",
+        f"⭐ Average Score: <b>{format_score(stats['avg_score'])}/10</b>",
         f"🗳 Total Ratings: <b>{stats['total_ratings']}</b>",
     ]
     if stats["recent_comments"]:
@@ -896,7 +1134,12 @@ def build_application(token: str) -> Application:
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(conv_handler)
     application.add_handler(CommandHandler("myratings", my_ratings_handler))
-    application.add_handler(CallbackQueryHandler(my_ratings_handler, pattern="^my_ratings$"))
+    application.add_handler(
+        CallbackQueryHandler(my_ratings_handler, pattern=r"^my_ratings(?::page:\d+)?$")
+    )
+    application.add_handler(
+        CallbackQueryHandler(lambda u, c: u.callback_query.answer(), pattern=r"^my_ratings:noop$")
+    )
     application.add_handler(CallbackQueryHandler(view_rating_callback, pattern=r"^view_rating:\d+$"))
     application.add_handler(CommandHandler("packstats", pack_stats_command))
     application.add_handler(CallbackQueryHandler(tier_info_callback, pattern=r"^tier_info:\w+$"))
